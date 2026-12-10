@@ -1,6 +1,12 @@
-# Bot de surveillance de stock Fnac -> notification iPhone via ntfy
+# Bot de surveillance de stock -> notification iPhone via ntfy
 # Il ne fait AUCUN achat : il t'envoie juste une alerte avec le lien.
-# Alerte UNIQUEMENT si l'offre est vendue par Fnac ET au prix max indiqué.
+#
+# Deux types de surveillance (réglés dans config.json) :
+#  - PRODUIT : alerte quand le produit passe en stock
+#      options : "vendeur" (ex. "fnac", vide = n'importe lequel)
+#                "prix_max" (ex. 229.99, absent = n'importe quel prix)
+#  - MOT-CLÉ : alerte quand un mot apparaît sur une page (ex. "tirage au sort")
+#      option : "mot_cle"
 
 import html as html_lib
 import json
@@ -24,6 +30,8 @@ USER_AGENTS = [
 ]
 
 MOTS_EN_STOCK = ("InStock", "LimitedAvailability", "PreOrder", "OnlineOnly")
+SIGNES_BLOCAGE = ("captcha-delivery", "geo.captcha", "cf-challenge", "challenge-platform",
+                  "just a moment...", "access denied", "px-captcha")
 
 
 def notifier(titre, message, url=None, priorite=5, tags=None):
@@ -39,8 +47,8 @@ def notifier(titre, message, url=None, priorite=5, tags=None):
         "tags": tags or [],
     }
     if url:
-        donnees["click"] = url  # toucher la notif ouvre la page Fnac
-        donnees["actions"] = [{"action": "view", "label": "Acheter", "url": url}]
+        donnees["click"] = url  # toucher la notif ouvre la page
+        donnees["actions"] = [{"action": "view", "label": "Ouvrir", "url": url}]
     try:
         requests.post("https://ntfy.sh/", json=donnees, timeout=15)
         print(f"Notification envoyée : {titre}")
@@ -86,7 +94,14 @@ def trouver_offres(objet, resultat):
                 trouver_offres(v, resultat)
 
 
-def verifier_stock(url, vendeur_voulu, prix_max):
+def texte_visible(page):
+    page = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", page, flags=re.S | re.I)
+    texte = re.sub(r"<[^>]+>", " ", page)
+    texte = html_lib.unescape(texte).replace(" ", " ")
+    return re.sub(r"\s+", " ", texte).lower()
+
+
+def verifier(url, vendeur_voulu, prix_max, mot_cle):
     """Retourne (statut, detail). statut = 'dispo', 'indispo', 'bloque' ou 'erreur'."""
     entetes = {
         "User-Agent": random.choice(USER_AGENTS),
@@ -102,12 +117,20 @@ def verifier_stock(url, vendeur_voulu, prix_max):
     page = r.text
     bas = page.lower()
 
-    # Protection anti-bot de la Fnac (captcha / blocage)
-    if r.status_code in (403, 429) or "captcha-delivery" in bas or "geo.captcha" in bas:
-        return "bloque", f"bloqué par la Fnac (HTTP {r.status_code})"
+    # Protection anti-bot du site (captcha / blocage)
+    if r.status_code in (403, 429, 503) or any(s in bas for s in SIGNES_BLOCAGE):
+        return "bloque", f"bloqué par le site (HTTP {r.status_code})"
     if r.status_code != 200:
         return "erreur", f"HTTP {r.status_code}"
 
+    texte = texte_visible(page)
+
+    # --- Mode MOT-CLÉ ---
+    if mot_cle:
+        trouve = mot_cle.lower() in texte
+        return ("dispo" if trouve else "indispo"), f"mot-clé « {mot_cle} » {'trouvé' if trouve else 'absent'}"
+
+    # --- Mode PRODUIT ---
     # 1) Méthode fiable : les données structurées de la page (JSON-LD)
     offres = []
     for bloc in re.findall(
@@ -125,28 +148,36 @@ def verifier_stock(url, vendeur_voulu, prix_max):
             for o in offres
         )
         for o in offres:
-            bon_vendeur = vendeur_voulu in o["vendeur"].lower()
-            bon_prix = o["prix"] is not None and o["prix"] <= prix_max + 0.001
+            bon_vendeur = (not vendeur_voulu) or vendeur_voulu in o["vendeur"].lower()
+            bon_prix = prix_max is None or (o["prix"] is not None and o["prix"] <= prix_max + 0.001)
             en_stock = any(m in o["dispo"] for m in MOTS_EN_STOCK)
             if bon_vendeur and bon_prix and en_stock:
-                return "dispo", f"OK : {o['vendeur']} à {o['prix']}€"
-        # Si aucune offre n'indique de vendeur, on passe à la méthode texte
-        if any(o["vendeur"] for o in offres):
+                return "dispo", f"en stock : {o['vendeur'] or 'magasin'} à {o['prix']}€"
+        # Si on cherche un vendeur précis mais qu'aucune offre n'indique de vendeur,
+        # on passe à la méthode texte. Sinon le JSON-LD fait foi.
+        if not vendeur_voulu or any(o["vendeur"] for o in offres):
             return "indispo", resume
 
     # 2) Méthode de secours : le texte visible de la page
-    texte = re.sub(r"<[^>]+>", " ", page)
-    texte = html_lib.unescape(texte).replace(" ", " ")
-    texte = re.sub(r"\s+", " ", texte).lower()
-    vendu_par_fnac = re.search(r"vendu (et expédié )?par " + re.escape(vendeur_voulu), texte)
-    prix_txt = f"{prix_max:.2f}".replace(".", ",")  # ex. 229,99
-    prix_ok = prix_txt in texte or prix_txt.replace(",", " €").replace(" ", "") in texte.replace(" ", "")
+    vendeur_ok = (not vendeur_voulu) or bool(
+        re.search(r"vendu (et expédié )?par " + re.escape(vendeur_voulu), texte)
+    )
+    if prix_max is None:
+        prix_ok, prix_txt = True, "tout prix"
+    else:
+        # On prend le premier prix affiché sur la page (en général celui du produit)
+        prix_trouves = [en_prix(x) for x in re.findall(r"(\d{1,4}(?:[.,]\d{2}))\s?€", texte)]
+        prix_trouves = [x for x in prix_trouves if x and x > 0]
+        premier = prix_trouves[0] if prix_trouves else None
+        prix_ok = premier is not None and premier <= prix_max + 0.001
+        prix_txt = f"{premier}€" if premier is not None else "prix introuvable"
     panier = "ajouter au panier" in texte
-    if vendu_par_fnac and prix_ok and panier:
-        return "dispo", f"OK (texte) : vendu par {vendeur_voulu} à {prix_txt}€"
+    indispo_txt = any(m in texte for m in ("rupture de stock", "produit indisponible", "épuisé"))
+    if vendeur_ok and prix_ok and panier and not indispo_txt:
+        return "dispo", f"en stock (texte) : {prix_txt}"
     return "indispo", (
-        f"texte : vendu par {vendeur_voulu}={'oui' if vendu_par_fnac else 'non'}, "
-        f"prix {prix_txt}={'oui' if prix_ok else 'non'}, panier={'oui' if panier else 'non'}"
+        f"texte : vendeur={'oui' if vendeur_ok else 'non'}, prix={'oui' if prix_ok else 'non'}, "
+        f"panier={'oui' if panier else 'non'}, rupture={'oui' if indispo_txt else 'non'}"
     )
 
 
@@ -161,22 +192,25 @@ def charger(fichier, defaut):
 def main():
     config = charger(FICHIER_CONFIG, {"produits": []})
     etat = charger(FICHIER_ETAT, {})
-    produits = [p for p in config.get("produits", []) if p.get("url", "").startswith("http")]
+    produits = [p for p in config.get("produits", []) if str(p.get("url", "")).startswith("http")]
 
     if not produits:
-        print("Aucun lien Fnac valide dans config.json.")
+        print("Aucun lien valide dans config.json.")
         if MODE_TEST:
-            notifier("Bot UPC : config à compléter", "Ajoute le lien Fnac dans config.json.", priorite=3)
+            notifier("Bot UPC : config à compléter", "Ajoute au moins un lien dans config.json.", priorite=3)
         return
 
     resume_test = []
 
     for p in produits:
         nom, url = p.get("nom", "Produit"), p["url"]
-        vendeur = str(p.get("vendeur", "fnac")).lower()
-        prix_max = float(p.get("prix_max", 229.99))
-        print(f"Vérification : {nom} (vendeur '{vendeur}', max {prix_max}€)")
-        statut, detail = verifier_stock(url, vendeur, prix_max)
+        vendeur = str(p.get("vendeur") or "").lower().strip()
+        prix_max = p.get("prix_max")
+        prix_max = float(prix_max) if prix_max not in (None, "") else None
+        mot_cle = str(p.get("mot_cle") or "").strip()
+
+        print(f"Vérification : {nom}")
+        statut, detail = verifier(url, vendeur, prix_max, mot_cle)
         print(f"  -> {statut} | {detail}")
 
         precedent = etat.get(url, {"statut": "inconnu", "blocages": 0, "alerte_blocage": False})
@@ -185,19 +219,20 @@ def main():
             precedent["blocages"] = precedent.get("blocages", 0) + 1
             if precedent["blocages"] >= SEUIL_BLOCAGES and not precedent.get("alerte_blocage"):
                 notifier(
-                    "Bot UPC bloqué",
-                    f"Problème depuis {precedent['blocages']} vérifications pour {nom} ({detail}). "
-                    "Les alertes risquent de ne pas marcher.",
+                    f"Bot bloqué : {nom}",
+                    f"Problème depuis {precedent['blocages']} vérifications ({detail}). "
+                    "Les alertes pour ce lien risquent de ne pas marcher.",
                     priorite=3,
                     tags=["warning"],
                 )
                 precedent["alerte_blocage"] = True
         else:
-            # Alerte uniquement quand on passe de "pas dispo" à "dispo"
+            # Alerte uniquement au passage "pas dispo" -> "dispo"
             if statut == "dispo" and precedent.get("statut") != "dispo":
+                titre = f"ALERTE : {nom}" if mot_cle else f"EN STOCK : {nom}"
                 notifier(
-                    f"EN STOCK : {nom}",
-                    f"Vendu par Fnac à {prix_max:.2f}€ ! Touche la notif pour acheter.".replace(".", ",", 1),
+                    titre,
+                    f"{detail}. Touche la notif pour ouvrir la page.",
                     url=url,
                     priorite=5,
                     tags=["rotating_light", "shopping_cart"],
