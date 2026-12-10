@@ -20,13 +20,13 @@
     "alerte_blocage": false
   },
   "https://www.play-in.com/fr/produit/659644/coffret-collection-ultra-premium-30-ans-journee-mentali-pokemon-fr": {
-    "statut": "inconnu",
-    "blocages": 1,
+    "statut": "indispo",
+    "blocages": 0,
     "alerte_blocage": false
   },
   "https://www.play-in.com/fr/produit/659645/coffret-collection-ultra-premium-30-ans-soiree-noctali-pokemon-fr": {
-    "statut": "inconnu",
-    "blocages": 1,
+    "statut": "indispo",
+    "blocages": 0,
     "alerte_blocage": false
   }
 }
