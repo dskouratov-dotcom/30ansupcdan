@@ -1,0 +1,10 @@
+{
+  "produits": [
+    {
+      "nom": "UPC Pokemon 30 ans",
+      "url": "COLLE_ICI_LE_LIEN_FNAC",
+      "vendeur": "fnac",
+      "prix_max": 229.99
+    }
+  ]
+}
