@@ -30,8 +30,20 @@ USER_AGENTS = [
 ]
 
 MOTS_EN_STOCK = ("InStock", "LimitedAvailability", "PreOrder", "OnlineOnly")
-SIGNES_BLOCAGE = ("captcha-delivery", "geo.captcha", "cf-challenge", "challenge-platform",
-                  "just a moment...", "access denied", "px-captcha")
+# Signes d'une VRAIE page de blocage (pas les scripts normaux présents partout)
+SIGNES_BLOCAGE = ("captcha-delivery", "geo.captcha", "<title>just a moment", "cf-chl-",
+                  "attention required! | cloudflare", "px-captcha")
+DOSSIER_DEBUG = "debug"
+
+
+def sauver_debug(nom, page):
+    """En mode test, enregistre la page reçue dans le dépôt pour pouvoir l'analyser."""
+    import subprocess
+    os.makedirs(DOSSIER_DEBUG, exist_ok=True)
+    fichier = os.path.join(DOSSIER_DEBUG, re.sub(r"[^a-z0-9]+", "-", nom.lower()).strip("-") + ".html")
+    with open(fichier, "w", encoding="utf-8") as f:
+        f.write(page)
+    subprocess.run(["git", "add", fichier], check=False)
 
 
 def notifier(titre, message, url=None, priorite=5, tags=None):
@@ -101,7 +113,7 @@ def texte_visible(page):
     return re.sub(r"\s+", " ", texte).lower()
 
 
-def verifier(url, vendeur_voulu, prix_max, mot_cle):
+def verifier(url, vendeur_voulu, prix_max, mot_cle, nom="page"):
     """Retourne (statut, detail). statut = 'dispo', 'indispo', 'bloque' ou 'erreur'."""
     entetes = {
         "User-Agent": random.choice(USER_AGENTS),
@@ -116,10 +128,13 @@ def verifier(url, vendeur_voulu, prix_max, mot_cle):
 
     page = r.text
     bas = page.lower()
+    if MODE_TEST:
+        sauver_debug(nom, page)
 
     # Protection anti-bot du site (captcha / blocage)
-    if r.status_code in (403, 429, 503) or any(s in bas for s in SIGNES_BLOCAGE):
-        return "bloque", f"bloqué par le site (HTTP {r.status_code})"
+    signe = next((s for s in SIGNES_BLOCAGE if s in bas), None)
+    if r.status_code in (403, 429, 503) or signe:
+        return "bloque", f"bloqué par le site (HTTP {r.status_code}{', ' + signe if signe else ''})"
     if r.status_code != 200:
         return "erreur", f"HTTP {r.status_code}"
 
@@ -210,7 +225,7 @@ def main():
         mot_cle = str(p.get("mot_cle") or "").strip()
 
         print(f"Vérification : {nom}")
-        statut, detail = verifier(url, vendeur, prix_max, mot_cle)
+        statut, detail = verifier(url, vendeur, prix_max, mot_cle, nom)
         print(f"  -> {statut} | {detail}")
 
         precedent = etat.get(url, {"statut": "inconnu", "blocages": 0, "alerte_blocage": False})
